@@ -10,6 +10,7 @@ from .fingerprint import fingerprint
 from .hunt import hunt
 from .pivots import ns
 from .shodan_client import ShodanClient
+from .enrich import station_bridge
 
 
 def _default_deps() -> dict:
@@ -28,6 +29,14 @@ def _default_deps() -> dict:
         "ns_reverse": ns.mnemonic_reverse(),
         "enrich": enrich,
     }
+
+
+def _chain(hooks):
+    def run(cluster):
+        for h in hooks:
+            cluster = h(cluster)
+        return cluster
+    return run
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -52,6 +61,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Skip GreyNoise pruning / enrichment.")
     h.add_argument("--drop-noise", action="store_true",
                    help="Remove nodes GreyNoise flags as internet noise.")
+    h.add_argument("--station", action="store_true",
+                   help="Enrich nodes with Station verdicts and refuse pivots "
+                        "that land on shared CDN infrastructure.")
+    h.add_argument("--enrich-budget", type=int, default=12, dest="enrich_budget",
+                   help="Max node enrichments when --station is set (default 12).")
     return p
 
 
@@ -74,7 +88,14 @@ def main(argv=None, deps=None) -> int:
         return 0
 
     if args.cmd == "hunt":
-        enrich = None if args.no_enrich else deps.get("enrich")
+        hooks = []
+        base = deps.get("enrich")
+        if base and not args.no_enrich:
+            hooks.append(base)
+        if args.station:
+            hooks.append(station_bridge(enrich_fn=deps.get("station_enrich"),
+                                        budget=args.enrich_budget))
+        enrich = _chain(hooks) if hooks else None
         result = hunt(
             args.seed,
             shodan=deps.get("shodan"),

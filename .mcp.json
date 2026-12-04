@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "grayfox": {
+      "command": "python",
+      "args": ["-m", "grayfox.mcp_server"],
+      "env": {
+        "GRAYFOX_ENV": "<absolute path to>/grayfox/.env",
+        "IOC_ENRICH_ENV": "<absolute path to>/cti-ioc-enrichment/.env"
+      }
+    }
+  }
+}

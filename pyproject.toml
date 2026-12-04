@@ -19,12 +19,12 @@ dependencies = [
 [project.optional-dependencies]
 # Real active TLS/JARM probes land with the active-extractor work.
 active = ["cryptography>=42.0"]
-mcp = ["mcp>=2.0"]
+mcp = ["mcp>=1.2.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
 grayfox = "grayfox.cli:main"
-# grayfox-mcp is added with the MCP server in a later PR.
+grayfox-mcp = "grayfox.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["grayfox*"]
