@@ -20,7 +20,8 @@ def test_ns_pivot_skips_shared_and_pivots_rare():
     hits = ns.ns_pivot("target.tld", resolver=resolver, reverse=lambda n: reverse_map.get(n, []))
     inds = {h["indicator"] for h in hits}
     assert inds == {"a.evil.tld", "b.evil.tld", "c.evil.tld"}  # cloudflare skipped, seed out, deduped
-    assert all(h["pivot"] == "ns" and h["confidence"] == "medium" for h in hits)
+    assert all(h["pivot"] == "ns" and h["confidence"] == "low" for h in hits)
+    assert all(h.get("shared_host_candidate") for h in hits)
 
 
 def test_ns_pivot_without_reverse_is_empty():

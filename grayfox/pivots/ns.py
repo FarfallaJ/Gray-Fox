@@ -7,7 +7,10 @@ those nameservers surfaces the rest of the cluster.
 The whole technique lives or dies on a popularity filter: a shared public provider
 (Cloudflare, Route 53, GoDaddy, …) hosts millions of unrelated domains, so pivoting
 on it is pure noise. Those are denylisted here; only rare nameservers are pivoted,
-at ``medium`` confidence (so the corroboration step still weighs them).
+at ``low`` confidence and flagged ``shared_host_candidate`` — a co-tenant is a lead,
+not a confirmed link, until enrichment weighs it. (A shared *hosting* provider's
+co-tenants can still be real cluster members on bulletproof infrastructure, so they
+are kept and labeled, never blindly refused the way a CDN edge is.)
 
 Forward resolution (domain -> NS) is a free DNS lookup. The reverse (NS -> domains)
 needs a dataset; the default uses Mnemonic's passive DNS (keyless). Both the resolver
@@ -103,7 +106,8 @@ def ns_pivot(
                 continue
             seen.add(dom)
             hits.append({"indicator": dom, "kind": "domain", "pivot": "ns",
-                         "confidence": "medium", "source": "ns", "nameserver": ns})
+                         "confidence": "low", "source": "ns", "nameserver": ns,
+                         "shared_host_candidate": True})
             if len(hits) >= limit:
                 return hits
     return hits
