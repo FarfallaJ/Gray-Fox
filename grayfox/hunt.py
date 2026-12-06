@@ -44,29 +44,45 @@ def hunt(
     kind = seed.get("kind")
     host = seed.get("host")
     hits: list[dict] = []
+    skipped: list[dict] = []
+
+    def _safe(label, fn, *a, **k):
+        # One flaky source (crt.sh timeout, a passive-DNS 5xx) must never abort
+        # the whole hunt. Record it and move on.
+        try:
+            return fn(*a, **k) or []
+        except Exception as e:  # noqa: BLE001
+            skipped.append({"pivot": label, "error": f"{type(e).__name__}: {e}"})
+            return []
 
     if kind in ("favicon", "jarm"):
         if shodan:
-            hits += run_pivots(shodan, signatures_from_seed(seed), max_results=max_results)
+            hits += _safe(kind, run_pivots, shodan,
+                          signatures_from_seed(seed), max_results=max_results)
     elif kind == "cert":
-        hits += cert_pivot(seed["value"], http=crt_http, limit=max_results)
+        hits += _safe("cert", cert_pivot, seed["value"], http=crt_http, limit=max_results)
     elif host:
         if kind == "ip" and shodan:
-            bundle = fingerprint(host, shodan=shodan)
-            hits += run_pivots(shodan, signatures_from_bundle(bundle), max_results=max_results)
+            def _ip_sig():
+                bundle = fingerprint(host, shodan=shodan)
+                return run_pivots(shodan, signatures_from_bundle(bundle),
+                                  max_results=max_results)
+            hits += _safe("favicon/jarm", _ip_sig)
         if kind in ("domain", "url"):
-            hits += cert_pivot(host, http=crt_http, limit=max_results, exclude=host)
+            hits += _safe("cert", cert_pivot, host, http=crt_http,
+                          limit=max_results, exclude=host)
             if ns_reverse is not None:
-                hits += ns_pivot(host, resolver=ns_resolver, reverse=ns_reverse, limit=max_results)
+                hits += _safe("ns", ns_pivot, host, resolver=ns_resolver,
+                              reverse=ns_reverse, limit=max_results)
         pdns_kind = "ip" if kind == "ip" else "domain"
-        hits += passive_dns_pivot(
-            host, pdns_kind,
-            vt_key=vt_key, validin_key=validin_key, ht_key=ht_key,
-            http=dns_http, text_http=dns_text_http,
-        )
+        hits += _safe("pdns", passive_dns_pivot, host, pdns_kind,
+                      vt_key=vt_key, validin_key=validin_key, ht_key=ht_key,
+                      http=dns_http, text_http=dns_text_http)
 
     hits = cluster.corroborate(hits, min_sources=corroborate_min)
     result = cluster.build(seed, hits, node_cap=node_cap)
+    if skipped:
+        result["skipped_pivots"] = skipped
     if enrich:
         result = enrich(result)
     return result
