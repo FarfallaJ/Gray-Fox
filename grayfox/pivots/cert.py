@@ -18,7 +18,7 @@ CERTSPOTTER = "https://api.certspotter.com/v1/issuances"
 def _default_http(url: str, params: dict[str, Any]) -> Any:
     import requests
 
-    r = requests.get(url, params=params, timeout=30, headers={"User-Agent": "grayfox"})
+    r = requests.get(url, params=params, timeout=10, headers={"User-Agent": "grayfox"})
     r.raise_for_status()
     return r.json()
 
