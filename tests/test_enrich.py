@@ -63,7 +63,7 @@ def test_cheap_cdn_detection_without_station(monkeypatch):
     # refused, with no network enrichment.
     def cdn(*texts):
         return "Cloudflare" if any("cloudflare" in (t or "").lower() for t in texts) else None
-    monkeypatch.setattr("grayfox.enrich._load_station", lambda: (None, cdn))
+    monkeypatch.setattr("grayfox.enrich._load_station", lambda: (None, cdn, None))
     c = {
         "seed": "seed.tld",
         "nodes": [
@@ -84,3 +84,44 @@ def test_enrich_budget_capped():
     hook = station_bridge(enrich_fn=fake_enrich, cdn_fn=lambda *t: None, budget=2)
     c = hook(_cluster())
     assert c["enrichment"]["enriched"] == 2   # only 2 of 3 enrichable nodes touched
+
+
+def test_hosting_classification_three_ways():
+    # CDN -> refuse; bulletproof -> keep & flag; shared-hosting benign -> lead;
+    # shared-hosting malicious co-tenant -> promoted (kept).
+    FAKE = {
+        "1.1.1.1": {"verdict": "benign", "hosting": "shared-cdn:Cloudflare",
+                    "tags": ["shared-cdn:Cloudflare"]},
+        "2.2.2.2": {"verdict": "unknown", "hosting": "bulletproof:DDoS-Guard",
+                    "tags": ["bulletproof:DDoS-Guard"]},
+        "3.3.3.3": {"verdict": "benign", "hosting": "shared-hosting:Trellian (parking)",
+                    "tags": ["shared-hosting:Trellian (parking)"]},
+        "evil-cotenant.tld": {"verdict": "malicious",
+                              "hosting": "shared-hosting:Trellian (parking)", "tags": []},
+    }
+
+    def enr(ind):
+        return FAKE.get(ind, {})
+
+    c = {"seed": "s.tld", "nodes": [
+        {"indicator": "s.tld", "kind": "domain", "role": "seed"},
+        {"indicator": "1.1.1.1", "kind": "ip"},
+        {"indicator": "2.2.2.2", "kind": "ip"},
+        {"indicator": "3.3.3.3", "kind": "ip"},
+        {"indicator": "evil-cotenant.tld", "kind": "domain"}],
+        "edges": [
+        {"src": "s.tld", "dst": "1.1.1.1", "pivot": "favicon", "confidence": "medium"},
+        {"src": "s.tld", "dst": "2.2.2.2", "pivot": "jarm", "confidence": "medium"},
+        {"src": "s.tld", "dst": "3.3.3.3", "pivot": "pdns", "confidence": "medium"},
+        {"src": "s.tld", "dst": "evil-cotenant.tld", "pivot": "pdns", "confidence": "medium"}]}
+
+    out = station_bridge(enrich_fn=enr, cdn_fn=lambda *t: None, budget=10)(c)
+    e = {x["dst"]: x for x in out["edges"]}
+    assert e["1.1.1.1"].get("refused") is True                       # CDN refused
+    assert e["2.2.2.2"].get("refused") is None                       # bulletproof kept
+    assert e["2.2.2.2"]["hosting"].startswith("bulletproof:")
+    assert e["3.3.3.3"]["confidence"] == "low" and e["3.3.3.3"]["shared_host_candidate"] is True
+    assert e["evil-cotenant.tld"].get("shared_host_candidate") is None   # promoted (kept)
+    en = out["enrichment"]
+    assert en["edges_refused"] == 1 and en["bulletproof_edges"] == 1
+    assert en["shared_host_leads"] == 1 and en["shared_host_promoted"] == 1
