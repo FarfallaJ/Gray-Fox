@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Passive-first C2 / infrastructure hunter \u2014 pivot a seed into a corroborated infrastructure cluster, with Station verdicts and shared-CDN pivot refusal.",
   "author": {
-    "name": "Derek Gannon"
+    "name": "DG"
   },
   "homepage": "https://github.com/FarfallaJ/Gray-Fox",
   "keywords": [
