@@ -8,7 +8,7 @@ the more a node is worth keeping.
 
 Sources, all free or already-owned:
   - VirusTotal  (keyed, owned)      JSON
-  - OTX         (keyed, owned)      JSON
+  - OTX         (keyless; sends X-OTX-API-KEY when a key is set) JSON
   - Mnemonic    (free, keyless)     JSON
   - Validin     (free community key) JSON   -- endpoint/schema flagged below
   - HackerTarget(free, keyless)     plain text
@@ -55,9 +55,13 @@ def _vt(indicator, kind, vt_key, get):
     ]
 
 
-def _otx(indicator, kind, get):
+def _otx(indicator, kind, otx_key, get):
+    # OTX answers passive-DNS queries without a key, but authenticated calls get
+    # higher rate limits, so send the key when one is configured.
     itype = "domain" if kind == "domain" else "IPv4"
-    data = get(f"{OTX_BASE}/indicators/{itype}/{quote(indicator, safe='')}/passive_dns", None)
+    headers = {"X-OTX-API-KEY": otx_key} if otx_key else None
+    data = get(f"{OTX_BASE}/indicators/{itype}/{quote(indicator, safe='')}/passive_dns",
+               headers)
     return [
         {"ip": d.get("address"), "hostname": d.get("hostname")}
         for d in (data.get("passive_dns") or [])
@@ -136,6 +140,7 @@ def passive_dns_pivot(
     kind: str,
     *,
     vt_key: str | None = None,
+    otx_key: str | None = None,
     validin_key: str | None = None,
     ht_key: str | None = None,
     http: Callable | None = None,
@@ -147,7 +152,7 @@ def passive_dns_pivot(
 
     sources: list[tuple[str, Callable]] = [
         ("vt", (lambda: _vt(indicator, kind, vt_key, get)) if vt_key else list),
-        ("otx", lambda: _otx(indicator, kind, get)),
+        ("otx", lambda: _otx(indicator, kind, otx_key, get)),
         ("mnemonic", lambda: _mnemonic(indicator, kind, get)),
         ("validin", (lambda: _validin(indicator, kind, validin_key, get)) if validin_key else list),
         ("hackertarget", lambda: _hackertarget(indicator, kind, ht_key, tget)),

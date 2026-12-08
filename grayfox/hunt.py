@@ -31,6 +31,7 @@ def hunt(
     dns_http: Callable | None = None,
     dns_text_http: Callable | None = None,
     vt_key: str | None = None,
+    otx_key: str | None = None,
     validin_key: str | None = None,
     ht_key: str | None = None,
     ns_resolver: Callable | None = None,
@@ -76,7 +77,7 @@ def hunt(
                               reverse=ns_reverse, limit=max_results)
         pdns_kind = "ip" if kind == "ip" else "domain"
         hits += _safe("pdns", passive_dns_pivot, host, pdns_kind,
-                      vt_key=vt_key, validin_key=validin_key, ht_key=ht_key,
+                      vt_key=vt_key, otx_key=otx_key, validin_key=validin_key, ht_key=ht_key,
                       http=dns_http, text_http=dns_text_http)
 
     hits = cluster.corroborate(hits, min_sources=corroborate_min)

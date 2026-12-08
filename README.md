@@ -93,7 +93,7 @@ in [`examples/sample_hunt.md`](examples/sample_hunt.md); regenerate it with
 | **JARM** | hosts with the same TLS server fingerprint | Shodan | Shodan | passive |
 | **Certificate** | sibling domains named in the same certs' SANs | crt.sh → Certspotter fallback | none | passive |
 | **Nameserver / reverse-NS** | domains delegated to the same *rare* nameservers | DNS lookup + Mnemonic passive DNS | none | passive |
-| **Passive DNS** | IPs a domain resolved to, or domains that pointed at an IP | VirusTotal, OTX, Mnemonic, HackerTarget, Validin | VT / Validin optional; others keyless | passive |
+| **Passive DNS** | IPs a domain resolved to, or domains that pointed at an IP | VirusTotal, OTX, Mnemonic, HackerTarget, Validin | VT, Validin optional; OTX keyless but uses your key when set (recommended, avoids throttling); Mnemonic / HackerTarget keyless | passive |
 | **Host fingerprint** | a host's favicon / JARM / HTTP signatures | Shodan's existing scan | Shodan | passive |
 | **Host fingerprint (active)** | favicon / HTTP signatures fetched from the host itself | direct HTTPS | none | **active — gated, needs `--confirm`** |
 | **Noise pruning** | flags internet-background scanners | GreyNoise | GreyNoise | passive |

@@ -35,6 +35,7 @@ def _deps() -> dict:
     return {
         "shodan": ShodanClient(key) if key else None,
         "vt_key": config.vt_key(),
+        "otx_key": config.otx_key(),
         "validin_key": config.validin_key(),
         "ht_key": config.hackertarget_key(),
         "gn_key": config.greynoise_key(),
@@ -72,7 +73,8 @@ def _hunt(seed: str, format: str = "json", max_results: int = 100,
     hook = _chain(hooks) if hooks else None
 
     result = _hunt_fn(
-        seed, shodan=d["shodan"], vt_key=d["vt_key"], validin_key=d["validin_key"],
+        seed, shodan=d["shodan"], vt_key=d["vt_key"], otx_key=d["otx_key"],
+        validin_key=d["validin_key"],
         ht_key=d["ht_key"], ns_reverse=d["ns_reverse"],
         max_results=max_results, node_cap=node_cap, enrich=hook,
     )

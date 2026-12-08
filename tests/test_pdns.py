@@ -113,3 +113,27 @@ def test_hackertarget_skips_quota_message():
     text_http = make_text({"reverseiplookup/?q=1.2.3.4": "API count exceeded - Increase Quota with Membership"})
     hits = pdns.passive_dns_pivot("1.2.3.4", "ip", http=make_json({}), text_http=text_http)
     assert all(h["source"] != "hackertarget" for h in hits)
+
+
+def _capture_otx_headers(**kw):
+    seen = {}
+
+    def http(url, headers=None):
+        if "otx.alienvault.com" in url:
+            seen["headers"] = headers
+        return {}
+
+    pdns.passive_dns_pivot("evil.tld", "domain", http=http,
+                           text_http=lambda url: "", **kw)
+    return seen
+
+
+def test_otx_sends_key_header_when_configured():
+    seen = _capture_otx_headers(otx_key="OTXKEY")
+    assert seen["headers"] == {"X-OTX-API-KEY": "OTXKEY"}
+
+
+def test_otx_runs_keyless_without_key():
+    seen = _capture_otx_headers()
+    assert "headers" in seen  # OTX still queried
+    assert not seen["headers"]  # but no key header sent
