@@ -203,7 +203,7 @@ The packaging files in the repo root:
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest        # 95 tests; every network call is faked — no keys or network needed
+python -m pytest        # 97 tests; every network call is faked — no keys or network needed
 ```
 
 CI runs the suite on Python 3.10–3.12 on every push.
