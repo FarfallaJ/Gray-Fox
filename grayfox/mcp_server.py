@@ -15,11 +15,14 @@ Run:  pip install -e ".[mcp]"   then   grayfox-mcp
 """
 from __future__ import annotations
 
+import secrets
+import time
 from typing import Optional
 
-from . import __version__, config, graph, greynoise
+from . import __version__, active, config, egress, graph, greynoise
 from .enrich import station_bridge
 from .fingerprint import fingerprint as _fingerprint_fn
+from .fingerprint import parse_seed as _parse_seed
 from .hunt import hunt as _hunt_fn
 from .pivots import ns
 from .shodan_client import ShodanClient
@@ -51,10 +54,77 @@ def _chain(hooks):
     return run
 
 
-def _fingerprint(seed: str, active: bool = False) -> dict:
+# Active runs need two calls: a preview (which issues a one-time token bound to
+# host + jarm) and a confirm that presents it. A single call can't both preview
+# and fire, so whoever approves the second call has seen what it will touch.
+_TOKEN_TTL = 600  # seconds
+_tokens: dict[str, tuple[str, bool, float]] = {}
+_limiter: Optional[active.RateLimiter] = None
+
+
+def _get_limiter() -> active.RateLimiter:
+    global _limiter
+    if _limiter is None:
+        _limiter = active.RateLimiter(min_interval=config.active_min_interval(),
+                                      max_runs=config.active_max_runs())
+    return _limiter
+
+
+def _active_deps() -> dict:
+    """Production wiring for an active run; tests monkeypatch this."""
+    return {"guard": egress.from_config(config),
+            "extractors_fn": active.default_extractors,
+            "missing": active.missing_deps,
+            "limiter": _get_limiter(),
+            "clock": time.time}
+
+
+def _fingerprint_active(seed: str, confirm: bool, jarm: bool,
+                        token: str | None) -> dict:
+    d = _active_deps()
+    missing = d["missing"](jarm)
+    if missing:
+        return {"gate": "deps_missing", "refused": True, "probes_sent": [],
+                "reason": "active mode refuses to run without its OPSEC "
+                          "dependencies: pip install " + " ".join(missing)}
+    try:
+        host = _parse_seed(seed).get("host")
+    except Exception:  # noqa: BLE001
+        host = None
+    if not host:
+        return {"error": f"could not parse a host from seed: {seed!r}"}
+
+    now = d["clock"]()
+    for k in [k for k, v in _tokens.items() if v[2] < now]:
+        _tokens.pop(k, None)
+
+    if not confirm:
+        out = _fingerprint_fn(seed, active=True, confirm=False, jarm=jarm,
+                              guard=d["guard"])
+        if out.get("egress", {}).get("ok"):
+            tok = secrets.token_urlsafe(9)
+            _tokens[tok] = (host, jarm, now + _TOKEN_TTL)
+            out["confirm_token"] = tok
+            out["message"] += (" Confirm by calling fingerprint again with "
+                               "confirm=True and this confirm_token "
+                               f"(valid {_TOKEN_TTL // 60} min, single use).")
+        return out
+
+    entry = _tokens.pop(token or "", None)
+    if entry is None or entry[0] != host or entry[1] != jarm or entry[2] < now:
+        return {"gate": "token_required", "refused": True, "probes_sent": [],
+                "reason": "confirm=True needs the confirm_token from a preview "
+                          "of this same host and jarm setting (run with "
+                          "active=True, confirm=False first)"}
+    return _fingerprint_fn(seed, active=True, confirm=True, jarm=jarm,
+                           extractors=d["extractors_fn"](jarm=jarm),
+                           guard=d["guard"], limiter=d["limiter"])
+
+
+def _fingerprint(seed: str, active: bool = False, confirm: bool = False,
+                 jarm: bool = False, confirm_token: str | None = None) -> dict:
     if active:
-        # Active touches the host directly; the tool call is the confirmation.
-        return _fingerprint_fn(seed, active=True, confirm=True)
+        return _fingerprint_active(seed, confirm, jarm, confirm_token)
     d = _deps()
     if not d["shodan"]:
         return {"error": "passive fingerprint needs a Shodan key (set SHODAN_API_KEY)"}
@@ -94,7 +164,9 @@ def _status() -> dict:
     except Exception:  # noqa: BLE001
         station = False
     return {"version": __version__, "keys": config.key_status(),
-            "station_bridge_available": station}
+            "station_bridge_available": station,
+            "active_mode": {**config.active_status(),
+                            "missing_deps": active.missing_deps(jarm=True)}}
 
 
 # --------------------------------------------------------------------------- #
@@ -117,12 +189,19 @@ def build_server():
     mcp = _Server(SERVER_NAME)
 
     @mcp.tool()
-    def fingerprint(seed: str, active: bool = False) -> dict:
+    def fingerprint(seed: str, active: bool = False, confirm: bool = False,
+                    jarm: bool = False, confirm_token: str = "") -> dict:
         """Passive-first fingerprint of a host: favicon hash, JARM, TLS cert and
-        nameservers, pulled from Shodan without touching the target. active=True
-        connects to the host directly (gated) for a live signature — use only
-        when you intend to touch the infrastructure."""
-        return _fingerprint(seed, active)
+        nameservers, pulled from Shodan without touching the target.
+
+        active=True CONNECTS TO THE TARGET and needs the analyst's explicit
+        go-ahead. It is two calls: first active=True, confirm=False returns a
+        preview (probes + verified VPN egress) and a confirm_token; only after
+        the analyst approves, call again with confirm=True and that token.
+        Refused unless a VPN tunnel is up and the egress ASN is not the home
+        ASN. jarm=True adds 10 recognisable JARM handshakes; prefer the passive
+        Shodan JARM and leave it off unless the analyst asks for it."""
+        return _fingerprint(seed, active, confirm, jarm, confirm_token or None)
 
     @mcp.tool()
     def hunt(seed: str, format: str = "json", max_results: int = 100,

@@ -95,7 +95,7 @@ in [`examples/sample_hunt.md`](examples/sample_hunt.md); regenerate it with
 | **Nameserver / reverse-NS** | domains delegated to the same *rare* nameservers | DNS lookup + Mnemonic passive DNS | none | passive |
 | **Passive DNS** | IPs a domain resolved to, or domains that pointed at an IP | VirusTotal, OTX, Mnemonic, HackerTarget, Validin | VT, Validin optional; OTX keyless but uses your key when set (recommended, avoids throttling); Mnemonic / HackerTarget keyless | passive |
 | **Host fingerprint** | a host's favicon / JARM / HTTP signatures | Shodan's existing scan | Shodan | passive |
-| **Host fingerprint (active)** | favicon / HTTP signatures fetched from the host itself | direct HTTPS | none | **active — gated, needs `--confirm`** |
+| **Host fingerprint (active)** | favicon / HTTP / cert (and opt-in JARM) fetched from the host itself | Chrome-impersonated HTTPS through your VPN | none | **active — gated: preview → confirm, VPN egress check, rate limit** |
 | **Noise pruning** | flags internet-background scanners | GreyNoise | GreyNoise | passive |
 | **Verdicts + CDN refusal** | per-node verdict / risk; refuses shared-CDN edges | Station | Station's keys | passive |
 
@@ -169,7 +169,32 @@ grayfox hunt favicon:116323821 --max 50 --node-cap 100
 grayfox fingerprint 203.0.113.7                         # passive: reads Shodan's scan
 grayfox fingerprint suspicious-domain.example --active  # gated: prints a preview only
 grayfox fingerprint suspicious-domain.example --active --confirm   # actually connects
+grayfox fingerprint suspicious-domain.example --active --confirm --jarm   # + active JARM
 ```
+
+### Active fingerprint safety
+
+Active mode is off by default and fails **closed**. Install its extras first
+(`pip install -e ".[active]"`); without them it refuses to run.
+
+| Control | What it does |
+|---|---|
+| Confirmation | A preview first; the MCP tool needs a second call carrying the preview's single-use `confirm_token` (10 min, bound to host + `jarm`). |
+| Egress guard | Refused unless a VPN tunnel adapter is up **and** the public egress ASN (IPv4) is not `GRAYFOX_HOME_ASN`. Tunnel re-checked before every probe; full check repeated after the run (`egress_warning` if it changed). |
+| Probe budget | 1× `GET /`, 1× `GET /favicon.ico` (Chrome TLS + headers via curl_cffi, IPv4, no redirects followed, body capped), 1× TLS handshake for the cert. JARM (10 recognisable handshakes) only with `jarm=True`; prefer Shodan's passive JARM. |
+| Rate limit | `GRAYFOX_ACTIVE_MIN_INTERVAL` (30 s + jitter) between runs, `GRAYFOX_ACTIVE_MAX` (10) per session. |
+| Output | The bundle records `egress` (exit IP/ASN), `probes_sent` and `probe_errors`. Attacker-controlled strings are clipped. |
+
+**Which VPNs work.** Any system-wide VPN (WireGuard, OpenVPN, or a commercial
+client). The check is vendor-neutral: the egress ASN must differ from your home
+ASN, and a tunnel adapter must be up. Adapter names are matched against a default
+list; if yours isn't detected, set `GRAYFOX_TUNNEL_IFACES` to a fragment of its name
+(`Get-NetAdapter` on Windows, `ip link` on Linux, `ifconfig` on macOS).
+Proxy-only setups (SOCKS/HTTP proxy, Tor) are **not** supported: some probes open
+direct connections a proxy would not carry, so the check refuses rather than leak.
+
+OPSEC: use a fresh VPN server per case, turn on the VPN's kill switch, and
+don't browse personally on that exit while probing.
 
 The banner prints to stderr, so piped output stays clean; silence it with
 `GRAYFOX_NO_BANNER=1`.
@@ -181,7 +206,7 @@ The banner prints to stderr, so piped output stays clean; silence it with
 
 | Tool | What it does |
 |---|---|
-| `fingerprint(seed, active=False)` | Passive signatures for a host via Shodan; `active=True` connects to the host |
+| `fingerprint(seed, active=False, confirm=False, jarm=False, confirm_token="")` | Passive signatures for a host via Shodan; `active=True` previews, then `confirm=True` + token connects to the host through the egress guard |
 | `hunt(seed, format, max_results, enrich, drop_noise)` | Pivot a seed into a corroborated cluster; `enrich=True` adds Station verdicts and refuses shared-CDN edges |
 | `status()` | Which keys resolve (names only, never values) and whether the Station bridge is importable |
 
@@ -217,7 +242,7 @@ CI runs the suite on Python 3.10–3.12 on every push.
 - [x] Graph export (DOT / Mermaid / CSV / Maltego / JSON) and CLI
 - [x] MCP server + Station bridge (verdicts, shared-CDN refusal)
 - [x] Shared-hosting / bulletproof classification
-- [ ] Active TLS / JARM extractor behind the confirmation gate
+- [x] Active TLS / JARM extractor behind the confirmation gate, VPN egress guard and rate limit
 - [ ] Confirm the Validin endpoint mapping against its API docs
 - [ ] Live smoke test as an opt-in CI job using repository secrets
 
@@ -229,7 +254,8 @@ For **authorised, defensive** threat-intelligence and research use only. Gray
 Fox is **passive by default**: it reads what Shodan, certificate-transparency
 logs and passive-DNS providers have already collected and does not contact the
 target. Active fingerprinting connects to the host directly; it is never the
-default and does nothing until explicitly confirmed (`--confirm` on the CLI).
+default and does nothing until explicitly confirmed (`--confirm` on the CLI, a
+preview token over MCP) and a VPN egress check passes.
 Only probe infrastructure you are authorised to touch. A cluster is a set of
 leads, not an attribution: verify every node against primary sources before
 acting on it.

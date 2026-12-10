@@ -4,20 +4,24 @@ Two modes, one gate:
 
 * **passive** (default) — read what Shodan already scanned for the host and lift the
   signatures from its record. Zero contact with the target.
-* **active** — connect and compute the signatures directly. Gated: an active call
-  with ``confirm=False`` returns a preview of exactly what it would probe and
-  touches nothing; only ``confirm=True`` fires.
+* **active** — connect and compute the signatures directly. Gated three ways:
+
+  1. ``confirm=False`` returns a preview of exactly what it would probe (and the
+     verified egress) and touches nothing; only ``confirm=True`` fires.
+  2. An :class:`~grayfox.egress.EgressGuard` must pass (VPN tunnel up, egress ASN
+     not a home ASN) or the run is refused. No guard = refused (fail closed). The
+     tunnel is re-checked before every probe and the full check is repeated after
+     the run, so a VPN drop mid-run is caught and flagged.
+  3. A :class:`~grayfox.active.RateLimiter` spaces runs out and caps them.
 
 The active probes are injected as ``extractors`` so the orchestration is testable
-offline; ``default_extractors()`` supplies real network probes for the favicon and
-HTTP fingerprint (TLS/JARM extractors arrive with the pivot PRs).
+offline; :func:`grayfox.active.default_extractors` supplies the real probes.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import ipaddress
-import re
 from typing import Any, Callable
 
 try:
@@ -25,7 +29,10 @@ try:
 except ImportError:  # pragma: no cover - mmh3 is a declared dependency
     mmh3 = None
 
-PROBES = "TLS handshake (JARM), HTTPS GET (favicon, title, headers)"
+PROBES = ("HTTPS GET / and /favicon.ico as Chrome (curl_cffi), "
+          "1 TLS handshake for the certificate")
+JARM_PROBES = "JARM: 10 crafted TLS handshakes (recognisable by design)"
+PROBE_ORDER = ("http", "favicon", "tls", "jarm")  # how a browser would go
 
 
 # -- Seed parsing ---------------------------------------------------------
@@ -54,7 +61,9 @@ def fingerprint(
     confirm: bool = False,
     shodan: Any = None,
     extractors: dict[str, Callable] | None = None,
-    egress: str | None = None,
+    jarm: bool = False,
+    guard: Any = None,
+    limiter: Any = None,
 ) -> dict[str, Any]:
     """Return a SignatureBundle for a host (or, for a gated active call awaiting
     confirmation, a preview describing what it would probe)."""
@@ -67,23 +76,42 @@ def fingerprint(
         return _passive_fingerprint(host, shodan)
 
     if not confirm:
-        return _preview(host, egress)
+        return _preview(host, jarm, guard)
 
-    return _active_fingerprint(host, extractors or {})
+    return _active_fingerprint(host, extractors or {}, jarm, guard, limiter)
 
 
 # -- Gate -----------------------------------------------------------------
-def _preview(host: str, egress: str | None) -> dict[str, Any]:
+def _probes(jarm: bool) -> str:
+    return f"{PROBES}; {JARM_PROBES}" if jarm else PROBES
+
+
+def _egress_status(guard: Any) -> dict[str, Any]:
+    if guard is None:
+        return {"ok": False, "reason": "no egress guard configured; refusing"}
+    try:
+        return guard.check()
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        return {"ok": False, "reason": f"egress check failed: {type(exc).__name__}"}
+
+
+def _preview(host: str, jarm: bool, guard: Any) -> dict[str, Any]:
+    eg = _egress_status(guard)
+    ready = "Re-run with confirm=True to proceed." if eg["ok"] else (
+        "An active run would be REFUSED: " + eg["reason"])
     return {
         "gate": "confirm_required",
         "host": host,
-        "probes": PROBES,
-        "egress": egress or "direct",
-        "message": (
-            f"Active fingerprint will connect to {host} and run: {PROBES}. "
-            f"Re-run with confirm=True to proceed."
-        ),
+        "probes": _probes(jarm),
+        "egress": eg,
+        "message": f"Active fingerprint will connect to {host} and run: "
+                   f"{_probes(jarm)}. {ready}",
     }
+
+
+def _refused(host: str, gate: str, reason: str, **extra: Any) -> dict[str, Any]:
+    return {"gate": gate, "host": host, "refused": True, "reason": reason,
+            "probes_sent": [], **extra}
 
 
 # -- Passive --------------------------------------------------------------
@@ -139,28 +167,60 @@ def _bundle_from_shodan(host: str, rec: dict[str, Any]) -> dict[str, Any]:
 
 
 # -- Active ---------------------------------------------------------------
-def _active_fingerprint(host: str, extractors: dict[str, Callable]) -> dict[str, Any]:
+def _active_fingerprint(host: str, extractors: dict[str, Callable], jarm: bool,
+                        guard: Any, limiter: Any) -> dict[str, Any]:
+    # 1. Egress first: nothing is sent, and no rate-limit slot is spent, unless
+    #    traffic is provably leaving through the tunnel.
+    eg = _egress_status(guard)
+    if not eg["ok"]:
+        return _refused(host, "egress_refused", eg["reason"], egress=eg)
+
+    # 2. Rate limit.
+    slot = limiter.acquire() if limiter is not None else {"ok": True, "waited": 0}
+    if not slot["ok"]:
+        return _refused(host, "rate_limited", slot["reason"], egress=eg)
+
     bundle = _empty_bundle(host)
     bundle["source"] = "active"
+    bundle["egress"] = {k: eg.get(k) for k in ("ip", "asn", "org", "tunnel")}
+    bundle["probes_sent"] = []
+    bundle["probe_errors"] = {}
+    bundle["rate_limit"] = {"waited_s": slot.get("waited", 0)}
 
-    fav = extractors.get("favicon")
-    if fav:
-        data = fav(host)
-        if data:
-            bundle["favicon"] = favicon_hash(data)
+    plan = [n for n in PROBE_ORDER
+            if n in extractors and (n != "jarm" or jarm)]
+    for i, name in enumerate(plan):
+        # 3. Re-check the tunnel (local, no network) before every probe.
+        try:
+            tun = guard.tunnel()
+        except Exception as exc:  # noqa: BLE001 - incl. a guard with no tunnel(): fail closed
+            tun = {"ok": False, "reason": f"tunnel check failed: {type(exc).__name__}"}
+        if not tun.get("ok"):
+            bundle["aborted"] = f"tunnel dropped before {name} probe: {tun.get('reason')}"
+            break
+        if i and limiter is not None and hasattr(limiter, "pause"):
+            limiter.pause()
+        bundle["probes_sent"].append(name)
+        try:
+            value = extractors[name](host)
+        except Exception as exc:  # noqa: BLE001 - one probe never aborts the run
+            bundle["probe_errors"][name] = type(exc).__name__
+            continue
+        if name == "favicon":
+            if value:
+                bundle["favicon"] = favicon_hash(value)
+        elif name == "jarm":
+            bundle["jarm"] = value
+        else:
+            bundle[name] = value or {}
 
-    http_fn = extractors.get("http")
-    if http_fn:
-        bundle["http"] = http_fn(host) or {}
-
-    tls_fn = extractors.get("tls")
-    if tls_fn:
-        bundle["tls"] = tls_fn(host) or {}
-
-    jarm_fn = extractors.get("jarm")
-    if jarm_fn:
-        bundle["jarm"] = jarm_fn(host)
-
+    # 4. Re-verify egress after the run: a VPN that dropped (or a server switch)
+    #    mid-run means the probes may not have left from the checked exit.
+    after = _egress_status(guard)
+    if not after["ok"] or after.get("asn") != eg.get("asn") or after.get("ip") != eg.get("ip"):
+        bundle["egress_warning"] = (
+            "egress changed or failed during the run; treat the vantage point "
+            "as uncertain" + (f" ({after.get('reason')})" if not after["ok"] else ""))
     return bundle
 
 
@@ -177,41 +237,7 @@ def _empty_bundle(host: str) -> dict[str, Any]:
     }
 
 
-# -- Default real probes (used in production; tests inject fakes) ----------
-_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
-
-
-def _extract_title(html: str) -> str | None:
-    m = _TITLE_RE.search(html or "")
-    return m.group(1).strip() if m else None
-
-
-def default_extractors(timeout: int = 15) -> dict[str, Callable]:  # pragma: no cover - network
-    """Real active probes for the favicon and HTTP fingerprint. Only reached on a
-    confirmed active run; TLS/JARM extractors arrive with the pivot PRs."""
-    import requests
-
-    def favicon(host: str) -> bytes | None:
-        for scheme in ("https", "http"):
-            try:
-                r = requests.get(f"{scheme}://{host}/favicon.ico", timeout=timeout)
-                if r.ok and r.content:
-                    return r.content
-            except requests.RequestException:
-                continue
-        return None
-
-    def http(host: str) -> dict[str, Any]:
-        for scheme in ("https", "http"):
-            try:
-                r = requests.get(f"{scheme}://{host}/", timeout=timeout)
-                return {
-                    "server": r.headers.get("Server"),
-                    "title": _extract_title(r.text),
-                    "body_sha256": hashlib.sha256(r.content).hexdigest(),
-                }
-            except requests.RequestException:
-                continue
-        return {}
-
-    return {"favicon": favicon, "http": http}
+# -- Back-compat: real probes now live in grayfox.active ---------------------
+def default_extractors(timeout: int = 15, jarm: bool = False):  # pragma: no cover - network
+    from .active import default_extractors as _real
+    return _real(timeout=timeout, jarm=jarm)

@@ -99,3 +99,32 @@ def key_status() -> dict[str, bool]:
         "VALIDIN_API_KEY", "HACKERTARGET_API_KEY",
     ]
     return {n: bool(get(n)) for n in names}
+
+
+# -- Active-probe safety settings (none of these are secrets) ----------------
+def _num(name: str, default: float) -> float:
+    try:
+        return float(get(name) or default)
+    except ValueError:
+        return default
+
+
+def active_min_interval() -> float:
+    """Seconds between active runs (``GRAYFOX_ACTIVE_MIN_INTERVAL``, default 30)."""
+    return _num("GRAYFOX_ACTIVE_MIN_INTERVAL", 30.0)
+
+
+def active_max_runs() -> int:
+    """Active runs allowed per connector session (``GRAYFOX_ACTIVE_MAX``, default 10)."""
+    return int(_num("GRAYFOX_ACTIVE_MAX", 10))
+
+
+def active_status() -> dict:
+    """Whether the active-probe safety settings resolve (no values that matter
+    for OPSEC are echoed: the home ASN is reported as set / not set)."""
+    return {
+        "GRAYFOX_HOME_ASN": bool(get("GRAYFOX_HOME_ASN")),
+        "GRAYFOX_TUNNEL_IFACES": get("GRAYFOX_TUNNEL_IFACES") or "default",
+        "GRAYFOX_ACTIVE_MIN_INTERVAL": active_min_interval(),
+        "GRAYFOX_ACTIVE_MAX": active_max_runs(),
+    }

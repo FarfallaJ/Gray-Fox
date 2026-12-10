@@ -34,12 +34,24 @@ def test_favicon_hash_uses_shodan_base64_convention():
 
 
 # -- the gate -------------------------------------------------------------
+class OkGuard:
+    def check(self):
+        return {"ok": True, "ip": "203.0.113.1", "asn": "AS64511", "org": "vpn", "tunnel": ["WireGuard Tunnel"]}
+
+    def tunnel(self):
+        return {"ok": True, "interfaces": ["WireGuard Tunnel"]}
+
+
 def test_active_without_confirm_is_gated():
-    out = fp.fingerprint("bad.example.com", active=True, confirm=False, egress="vpn")
+    calls = []
+    ex = {"http": lambda h: calls.append(h)}
+    out = fp.fingerprint("bad.example.com", active=True, confirm=False,
+                         extractors=ex, guard=OkGuard())
     assert out["gate"] == "confirm_required"
     assert out["host"] == "bad.example.com"
-    assert out["egress"] == "vpn"
+    assert out["egress"]["ok"] is True and out["egress"]["asn"] == "AS64511"
     assert "favicon" not in out  # nothing was computed
+    assert calls == []
 
 
 def test_active_fires_only_with_confirm():
@@ -49,7 +61,8 @@ def test_active_fires_only_with_confirm():
         "http": lambda host: {"server": "nginx", "title": "Login", "body_sha256": "deadbeef"},
         "jarm": lambda host: "jarmhash",
     }
-    out = fp.fingerprint("bad.example.com", active=True, confirm=True, extractors=extractors)
+    out = fp.fingerprint("bad.example.com", active=True, confirm=True,
+                         extractors=extractors, jarm=True, guard=OkGuard())
     assert out["source"] == "active"
     assert out["favicon"]["mmh3"] == mmh3.hash(base64.encodebytes(data))
     assert out["http"]["server"] == "nginx"

@@ -3,6 +3,21 @@
 All notable changes to Gray Fox. Version numbers follow the package version in
 `grayfox/__init__.py`.
 
+## Unreleased — 2026-12-10
+
+### Active fingerprinting, done safely
+
+- `egress.py`: fail-closed VPN egress guard (tunnel adapter up + egress ASN not
+  `GRAYFOX_HOME_ASN`, IPv4 lookup via a neutral IP-info service).
+- `active.py`: real probes. Chrome-impersonated `GET /` and `/favicon.ico`
+  (curl_cffi, IPv4, no redirects, capped bodies), one TLS handshake for the
+  cert, opt-in active JARM (pyjarm); rate limiter with jitter and a session cap.
+- `fingerprint`: egress checked before the run, tunnel before every probe, full
+  check again after; bundle records the vantage point and probes sent.
+- MCP `fingerprint` no longer treats the call as confirmation: preview first,
+  then `confirm=True` with a single-use `confirm_token`.
+- CLI: `--jarm`; exit code 3 when an active run is refused.
+
 ## 0.1.0 — 2026-12
 
 ### Build history

@@ -30,8 +30,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Real active TLS/JARM probes land with the active-extractor work.
-active = ["cryptography>=42.0"]
+# Active fingerprinting refuses to run without these (fail closed):
+# curl_cffi = Chrome-identical TLS/HTTP, psutil = VPN tunnel check,
+# pyjarm = opt-in active JARM, cryptography = cert subject/issuer/serial.
+active = ["curl_cffi>=0.7", "psutil>=5.9", "pyjarm>=0.0.5", "cryptography>=42.0"]
 mcp = ["mcp>=1.2.0"]
 dev = ["pytest>=8.0"]
 
