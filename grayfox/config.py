@@ -101,6 +101,28 @@ def key_status() -> dict[str, bool]:
     return {n: bool(get(n)) for n in names}
 
 
+# -- Quota settings (not secrets) --------------------------------------------
+def _limit(name: str, default: int) -> int | None:
+    raw = (get(name) or "").strip().lower()
+    if raw in ("unlimited", "none", "-1"):
+        return None
+    try:
+        return max(0, int(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def greynoise_node_limit() -> int | None:
+    """Max GreyNoise node lookups per hunt (``GRAYFOX_GREYNOISE_NODES``, default 10)."""
+    return _limit("GRAYFOX_GREYNOISE_NODES", 10)
+
+
+def scarce_top() -> int:
+    """Non-seed nodes that get the scarce sources (``GRAYFOX_SCARCE_TOP``, default 3)."""
+    v = _limit("GRAYFOX_SCARCE_TOP", 3)
+    return 1000 if v is None else v
+
+
 # -- Active-probe safety settings (none of these are secrets) ----------------
 def _num(name: str, default: float) -> float:
     try:

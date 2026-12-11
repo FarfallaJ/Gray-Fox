@@ -5,6 +5,7 @@ seed is fingerprinted first (passively, via Shodan) to get its favicon/JARM, and
 pivots on its cert (crt.sh), passive DNS (VT / OTX / Mnemonic / Validin / HackerTarget),
 and nameservers. Weak passive-DNS and NS hits are corroborated/weighted before they
 join. ``enrich`` is an injectable hook (GreyNoise pruning, or the Station verdict bridge).
+``ledger`` (a Station QuotaLedger) gates the VirusTotal / OTX passive-DNS lookups.
 """
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ def hunt(
     max_results: int = 100,
     corroborate_min: int = 2,
     enrich: Callable[[dict], dict] | None = None,
+    ledger: Any = None,
 ) -> dict:
     seed = seed_mod.parse(raw_seed)
     kind = seed.get("kind")
@@ -76,6 +78,11 @@ def hunt(
                 hits += _safe("ns", ns_pivot, host, resolver=ns_resolver,
                               reverse=ns_reverse, limit=max_results)
         pdns_kind = "ip" if kind == "ip" else "domain"
+        if ledger is not None:  # passive-DNS lookups draw on the run's VT / OTX budgets
+            if vt_key and not ledger.allow("virustotal"):
+                vt_key = None
+            if otx_key and not ledger.allow("otx"):
+                otx_key = None
         hits += _safe("pdns", passive_dns_pivot, host, pdns_kind,
                       vt_key=vt_key, otx_key=otx_key, validin_key=validin_key, ht_key=ht_key,
                       http=dns_http, text_http=dns_text_http)

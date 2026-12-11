@@ -199,6 +199,21 @@ don't browse personally on that exit while probing.
 The banner prints to stderr, so piped output stays clean; silence it with
 `GRAYFOX_NO_BANNER=1`.
 
+## Quota
+
+A hunt never drains a quota quietly. Every result carries a `quota` block, e.g.
+`shodan-query 2/50 · greynoise 4/25 · virustotal 3/60`, with any source whose
+budget ran out under `quota.skipped_sources`.
+
+- Per-source budgets come from Station (`STATION_BUDGET_<SOURCE>` in the shared `.env`).
+- GreyNoise noise tagging checks at most `GRAYFOX_GREYNOISE_NODES` (default 10) IP
+  nodes per hunt, highest risk first, and skips nodes Station already classified.
+- `enrich=True` is tiered: cheap sources (abuse.ch, OTX, AbuseIPDB, InternetDB,
+  RDAP) on every enriched node; VirusTotal / GreyNoise / Shodan / urlscan only on
+  the seed and the top `GRAYFOX_SCARCE_TOP` (default 3) nodes. `enrich_full=True`
+  spends them on every enriched node.
+- Passive-DNS lookups on VirusTotal and OTX draw on the same budgets.
+
 ## MCP server / plugin
 
 `grayfox-mcp` exposes three tools to any
@@ -228,7 +243,7 @@ The packaging files in the repo root:
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest        # 97 tests; every network call is faked — no keys or network needed
+python -m pytest        # 158 tests; every network call is faked — no keys or network needed
 ```
 
 CI runs the suite on Python 3.10–3.12 on every push.

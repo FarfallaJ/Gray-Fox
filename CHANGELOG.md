@@ -3,7 +3,21 @@
 All notable changes to Gray Fox. Version numbers follow the package version in
 `grayfox/__init__.py`.
 
-## Unreleased — 2026-12-10
+## Unreleased — 2026-12-11
+
+### Per-source quota budgets
+
+- GreyNoise noise tagging was uncapped: one lookup per IP node (up to 200) on
+  every hunt with a GreyNoise key, enrich or not. It now checks at most
+  `GRAYFOX_GREYNOISE_NODES` (default 10) nodes, highest risk first, and skips
+  nodes Station already classified.
+- Station bridge enrichment is tiered: cheap sources on every enriched node,
+  VirusTotal / GreyNoise / Shodan / urlscan on the seed and the top
+  `GRAYFOX_SCARCE_TOP` (default 3) nodes; `enrich_full=True` restores one full pass.
+- Every hunt result carries `quota` (per-source usage line + `skipped_sources`)
+  from Station's quota ledger; passive-DNS VT/OTX lookups draw on it too.
+
+## 2026-12-10
 
 ### Active fingerprinting, done safely
 

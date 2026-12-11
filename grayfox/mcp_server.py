@@ -20,7 +20,7 @@ import time
 from typing import Optional
 
 from . import __version__, active, config, egress, graph, greynoise
-from .enrich import station_bridge
+from .enrich import new_ledger, station_bridge
 from .fingerprint import fingerprint as _fingerprint_fn
 from .fingerprint import parse_seed as _parse_seed
 from .hunt import hunt as _hunt_fn
@@ -136,27 +136,54 @@ def _fingerprint(seed: str, active: bool = False, confirm: bool = False,
 
 def _hunt(seed: str, format: str = "json", max_results: int = 100,
           node_cap: int = 200, enrich: bool = False, drop_noise: bool = False,
-          enrich_budget: int = 12) -> dict:
+          enrich_budget: int = 12, enrich_full: bool = False) -> dict:
     d = _deps()
+    ledger = new_ledger()  # per-hunt Station quota ledger (None without Station)
     hooks = []
-    if d["gn_key"]:  # baseline passive noise tagging whenever a GN key exists
-        hooks.append(lambda c: greynoise.annotate_cluster(c, key=d["gn_key"]))
-    if enrich:       # full Station bridge: verdicts + shared-CDN pivot refusal
-        hooks.append(station_bridge(budget=enrich_budget))
+    if enrich:       # Station bridge first: verdicts + CDN refusal; carries GreyNoise for its nodes
+        hooks.append(station_bridge(budget=enrich_budget, ledger=ledger,
+                                    full=enrich_full, scarce_top=config.scarce_top()))
+    if d["gn_key"]:  # passive noise tagging, capped per hunt, top-risk nodes first
+        hooks.append(lambda c: greynoise.annotate_cluster(
+            c, key=d["gn_key"], limit=config.greynoise_node_limit(), ledger=ledger))
     hook = _chain(hooks) if hooks else None
 
     result = _hunt_fn(
         seed, shodan=d["shodan"], vt_key=d["vt_key"], otx_key=d["otx_key"],
         validin_key=d["validin_key"],
         ht_key=d["ht_key"], ns_reverse=d["ns_reverse"],
-        max_results=max_results, node_cap=node_cap, enrich=hook,
+        max_results=max_results, node_cap=node_cap, enrich=hook, ledger=ledger,
     )
     if drop_noise:
         result = greynoise.drop_noise(result)
+    result["quota"] = _quota_block(ledger, d["shodan"], result)
     if format == "json":
         return result
     return {"format": format, "seed": result.get("seed"),
-            "rendered": graph.render(result, format)}
+            "rendered": graph.render(result, format), "quota": result["quota"]}
+
+
+def _quota_block(ledger, shodan, result: dict) -> dict:
+    """Per-source usage for this hunt, e.g. ``shodan-query 2/50 · greynoise 4/25``."""
+    if shodan is not None and ledger is not None:
+        ledger.note("shodan-query", shodan.queries_used, shodan.query_cap)
+    gn = result.get("greynoise_check") or {}
+    if ledger is None:
+        parts = []
+        if shodan is not None:
+            parts.append(f"shodan-query {shodan.queries_used}/{shodan.query_cap}")
+        if gn:
+            parts.append(f"greynoise {gn.get('checked', 0)} nodes")
+        return {"line": " · ".join(parts) or "no metered lookups", "meters": {},
+                "skipped_sources": [],
+                "note": "Station not importable: only Shodan and GreyNoise node caps apply"}
+    q = ledger.to_dict()
+    if gn.get("not_checked") and not any(x["source"] == "greynoise"
+                                         for x in q["skipped_sources"]):
+        q["skipped_sources"].append({"source": "greynoise",
+                                     "skipped_lookups": gn["not_checked"],
+                                     "reason": gn.get("reason")})
+    return q
 
 
 def _status() -> dict:
@@ -212,16 +239,24 @@ def build_server():
 
     @mcp.tool()
     def hunt(seed: str, format: str = "json", max_results: int = 100,
-             enrich: bool = False, drop_noise: bool = False) -> dict:
+             enrich: bool = False, drop_noise: bool = False,
+             enrich_full: bool = False) -> dict:
         """Pivot a seed (domain, IP, url:, or a signature favicon:/jarm:/cert:)
         into a corroborated infrastructure cluster via passive sources (favicon/
         JARM/cert/passive-DNS/nameserver), with weak passive-DNS hits weighted by
         cross-source corroboration. format: json | dot | mermaid | csv | maltego.
         enrich=True adds Station verdicts and refuses edges that land on shared
         CDN infrastructure (not attributable). drop_noise=True removes nodes
-        GreyNoise flags as internet background noise."""
+        GreyNoise flags as internet background noise.
+
+        Quota: every metered source draws on a per-hunt budget (STATION_BUDGET_*);
+        `quota.line` reports usage (e.g. "shodan-query 2/50 · greynoise 4/25") and
+        `quota.skipped_sources` lists any source whose budget ran out. Enrichment
+        is tiered: cheap sources on every node, VirusTotal / GreyNoise / Shodan /
+        urlscan only on the seed and top-risk nodes; enrich_full=True spends them
+        on every enriched node."""
         return _hunt(seed, format=format, max_results=max_results,
-                     enrich=enrich, drop_noise=drop_noise)
+                     enrich=enrich, drop_noise=drop_noise, enrich_full=enrich_full)
 
     @mcp.tool()
     def status() -> dict:
