@@ -14,6 +14,12 @@ Two modes, one gate:
      the run, so a VPN drop mid-run is caught and flagged.
   3. A :class:`~grayfox.active.RateLimiter` spaces runs out and caps them.
 
+When a ``resolver`` is wired in (the MCP server does), the host is resolved
+after the egress check and before anything else: a name that doesn't resolve
+(NXDOMAIN / SERVFAIL / timeout / no A record) is reported as such, marked
+``inconclusive``, sends no probe and does not spend a rate-limit slot. The
+preview flags it too, so nobody confirms a probe against a dead name.
+
 The active probes are injected as ``extractors`` so the orchestration is testable
 offline; :func:`grayfox.active.default_extractors` supplies the real probes.
 """
@@ -64,6 +70,7 @@ def fingerprint(
     jarm: bool = False,
     guard: Any = None,
     limiter: Any = None,
+    resolver: Callable[[str], dict] | None = None,
 ) -> dict[str, Any]:
     """Return a SignatureBundle for a host (or, for a gated active call awaiting
     confirmation, a preview describing what it would probe)."""
@@ -76,9 +83,9 @@ def fingerprint(
         return _passive_fingerprint(host, shodan)
 
     if not confirm:
-        return _preview(host, jarm, guard)
+        return _preview(host, jarm, guard, resolver)
 
-    return _active_fingerprint(host, extractors or {}, jarm, guard, limiter)
+    return _active_fingerprint(host, extractors or {}, jarm, guard, limiter, resolver)
 
 
 # -- Gate -----------------------------------------------------------------
@@ -95,18 +102,47 @@ def _egress_status(guard: Any) -> dict[str, Any]:
         return {"ok": False, "reason": f"egress check failed: {type(exc).__name__}"}
 
 
-def _preview(host: str, jarm: bool, guard: Any) -> dict[str, Any]:
+def _resolve(host: str, resolver: Callable[[str], dict] | None) -> dict | None:
+    """DNS pre-flight. Only ever called after the egress guard passed, so the
+    lookup leaves through the tunnel like the probes would."""
+    if resolver is None:
+        return None
+    try:
+        return resolver(host) or {"rcode": "ERROR", "a": []}
+    except Exception as exc:  # noqa: BLE001 - a resolver bug is a DNS failure, not a crash
+        return {"rcode": "ERROR", "a": [], "note": type(exc).__name__}
+
+
+def _dns_failure(res: dict | None) -> str | None:
+    from .active import dns_failure
+    return dns_failure(res)
+
+
+def _preview(host: str, jarm: bool, guard: Any,
+             resolver: Callable[[str], dict] | None = None) -> dict[str, Any]:
     eg = _egress_status(guard)
-    ready = "Re-run with confirm=True to proceed." if eg["ok"] else (
-        "An active run would be REFUSED: " + eg["reason"])
-    return {
-        "gate": "confirm_required",
-        "host": host,
-        "probes": _probes(jarm),
-        "egress": eg,
-        "message": f"Active fingerprint will connect to {host} and run: "
-                   f"{_probes(jarm)}. {ready}",
-    }
+    out: dict[str, Any] = {"gate": "confirm_required", "host": host,
+                           "probes": _probes(jarm), "egress": eg}
+    if not eg["ok"]:
+        # No DNS lookup either: off-tunnel it would leak interest in the host.
+        ready = "An active run would be REFUSED: " + eg["reason"]
+    else:
+        res = _resolve(host, resolver)
+        fail = _dns_failure(res)
+        if res is not None:
+            out["dns"] = res
+        if fail:
+            out["gate"] = "dns_unresolved"
+            out["inconclusive"] = True
+            out["reason"] = fail
+            out["message"] = (f"{host} does not resolve ({fail}). Nothing to probe: "
+                              "an active run would send nothing and is not offered. "
+                              "Result is INCONCLUSIVE about the host, not clean.")
+            return out
+        ready = "Re-run with confirm=True to proceed."
+    out["message"] = (f"Active fingerprint will connect to {host} and run: "
+                      f"{_probes(jarm)}. {ready}")
+    return out
 
 
 def _refused(host: str, gate: str, reason: str, **extra: Any) -> dict[str, Any]:
@@ -168,12 +204,22 @@ def _bundle_from_shodan(host: str, rec: dict[str, Any]) -> dict[str, Any]:
 
 # -- Active ---------------------------------------------------------------
 def _active_fingerprint(host: str, extractors: dict[str, Callable], jarm: bool,
-                        guard: Any, limiter: Any) -> dict[str, Any]:
+                        guard: Any, limiter: Any,
+                        resolver: Callable[[str], dict] | None = None) -> dict[str, Any]:
     # 1. Egress first: nothing is sent, and no rate-limit slot is spent, unless
     #    traffic is provably leaving through the tunnel.
     eg = _egress_status(guard)
     if not eg["ok"]:
         return _refused(host, "egress_refused", eg["reason"], egress=eg)
+
+    # 1b. DNS pre-flight: a dead name is a finding (NXDOMAIN etc.), not an empty
+    #     result, and it doesn't cost one of the session's active runs.
+    res = _resolve(host, resolver)
+    fail = _dns_failure(res)
+    if fail:
+        return {"gate": "dns_unresolved", "host": host, "inconclusive": True,
+                "status": "inconclusive", "reason": fail, "dns": res,
+                "probes_sent": [], "egress": eg}
 
     # 2. Rate limit.
     slot = limiter.acquire() if limiter is not None else {"ok": True, "waited": 0}
@@ -186,6 +232,10 @@ def _active_fingerprint(host: str, extractors: dict[str, Callable], jarm: bool,
     bundle["probes_sent"] = []
     bundle["probe_errors"] = {}
     bundle["rate_limit"] = {"waited_s": slot.get("waited", 0)}
+    if res is not None:
+        bundle["dns"] = res
+        if res.get("rcode") != "IP":
+            bundle["ips"] = list(res.get("a") or [])
 
     plan = [n for n in PROBE_ORDER
             if n in extractors and (n != "jarm" or jarm)]
@@ -204,7 +254,9 @@ def _active_fingerprint(host: str, extractors: dict[str, Callable], jarm: bool,
         try:
             value = extractors[name](host)
         except Exception as exc:  # noqa: BLE001 - one probe never aborts the run
-            bundle["probe_errors"][name] = type(exc).__name__
+            from .active import ProbeFailed, _clip
+            bundle["probe_errors"][name] = (_clip(exc) if isinstance(exc, ProbeFailed)
+                                            else type(exc).__name__)
             continue
         if name == "favicon":
             if value:
@@ -213,6 +265,17 @@ def _active_fingerprint(host: str, extractors: dict[str, Callable], jarm: bool,
             bundle["jarm"] = value
         else:
             bundle[name] = value or {}
+
+    # 3b. Did anything come back? An all-empty bundle must say so, with why,
+    #     rather than look like a clean host.
+    got = [n for n in ("http", "tls", "favicon", "jarm") if bundle.get(n)]
+    bundle["status"] = "ok" if got else "inconclusive"
+    if not got:
+        why = "; ".join(f"{k}: {v}" for k, v in bundle["probe_errors"].items())
+        bundle["inconclusive"] = True
+        bundle["reason"] = ("no probe returned data" + (f" ({why})" if why else "")
+                            + (f"; {bundle['aborted']}" if bundle.get("aborted") else "")
+                            + ". Inconclusive about the host, not clean.")
 
     # 4. Re-verify egress after the run: a VPN that dropped (or a server switch)
     #    mid-run means the probes may not have left from the checked exit.

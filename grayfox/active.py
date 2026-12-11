@@ -105,6 +105,58 @@ class RateLimiter:
         self.sleep(self.rand(0.5, 2.0))
 
 
+# -- DNS pre-flight ---------------------------------------------------------------
+class ProbeFailed(Exception):
+    """A probe got no answer at all; the message says why (recorded, not hidden)."""
+
+
+def resolve_host(host: str, lifetime: float = 8.0) -> dict[str, Any]:  # pragma: no cover - network
+    """Resolve ``host`` to IPv4 through the system resolver (i.e. the VPN's, once
+    the egress guard has passed). Sends nothing to the target itself.
+
+    Returns ``{"rcode": NOERROR|NXDOMAIN|SERVFAIL|TIMEOUT|NODATA|ERROR, "a": [...]}``.
+    An IP literal is returned as-is with rcode ``IP``."""
+    if _is_ip(host):
+        return {"rcode": "IP", "a": [host]}
+    try:
+        import dns.exception
+        import dns.resolver
+    except ImportError:  # dnspython is a declared dependency; degrade to the OS
+        ip = _ipv4(host)
+        return {"rcode": "NOERROR" if ip else "ERROR", "a": [ip] if ip else [],
+                "note": "dnspython missing; OS resolver can't tell NXDOMAIN from other failures"}
+    try:
+        ans = dns.resolver.resolve(host, "A", lifetime=lifetime)
+    except dns.resolver.NXDOMAIN:
+        return {"rcode": "NXDOMAIN", "a": []}
+    except dns.resolver.NoAnswer:
+        return {"rcode": "NODATA", "a": []}
+    except dns.resolver.NoNameservers:
+        return {"rcode": "SERVFAIL", "a": []}
+    except dns.exception.Timeout:
+        return {"rcode": "TIMEOUT", "a": []}
+    except Exception as exc:  # noqa: BLE001
+        return {"rcode": "ERROR", "a": [], "note": type(exc).__name__}
+    return {"rcode": "NOERROR", "a": sorted({r.to_text() for r in ans})}
+
+
+def dns_failure(res: dict[str, Any] | None) -> str | None:
+    """Human reason when a resolution result means 'nothing to probe', else None."""
+    if not res:
+        return None
+    if res.get("a"):
+        return None
+    rcode = res.get("rcode") or "ERROR"
+    return {
+        "NXDOMAIN": "dns: NXDOMAIN (the name does not exist; domain dead, "
+                    "expired or suspended)",
+        "NODATA": "dns: no A record (name exists but has no IPv4 address)",
+        "SERVFAIL": "dns: SERVFAIL (its nameservers failed or refused; "
+                    "often a broken or pulled delegation)",
+        "TIMEOUT": "dns: timeout (no answer from its nameservers)",
+    }.get(rcode, f"dns: resolution failed ({rcode})")
+
+
 # -- Real extractors ------------------------------------------------------------
 def _ipv4(host: str) -> str | None:
     try:
@@ -141,10 +193,12 @@ def default_extractors(timeout: int = 15, jarm: bool = False) -> dict[str, Calla
             r.close()
 
     def http(host: str) -> dict[str, Any]:
+        errs = []
         for scheme in ("https", "http"):
             try:
                 status, headers, body, truncated = _get(f"{scheme}://{host}/", MAX_BODY)
-            except Exception:  # noqa: BLE001 - try plain HTTP once, then give up
+            except Exception as exc:  # noqa: BLE001 - try plain HTTP once, then give up
+                errs.append(f"{scheme}: {type(exc).__name__}: {_clip(exc)}")
                 continue
             state["scheme"] = scheme
             hdr = {k.lower(): v for k, v in headers.items()}
@@ -157,7 +211,8 @@ def default_extractors(timeout: int = 15, jarm: bool = False) -> dict[str, Calla
                 "body_sha256": hashlib.sha256(body).hexdigest(),
                 "body_truncated": truncated,
             }
-        return {}
+        # Never return an empty dict for "no answer": that reads as "nothing there".
+        raise ProbeFailed("; ".join(errs) or "no response")
 
     def favicon(host: str) -> bytes | None:
         scheme = state["scheme"]
@@ -172,7 +227,7 @@ def default_extractors(timeout: int = 15, jarm: bool = False) -> dict[str, Calla
     def tls(host: str) -> dict[str, Any]:
         ip = _ipv4(host)
         if not ip:
-            return {}
+            raise ProbeFailed("could not resolve an IPv4 address")
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE

@@ -350,3 +350,87 @@ def test_rate_limiter_is_thread_safe():
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert results.count(True) == 5 and lim.runs == 5
+
+
+# -- DNS pre-flight: a dead name is reported, never an empty "clean" result -----
+def _res(rcode, a=()):
+    return lambda host: {"rcode": rcode, "a": list(a)}
+
+
+@pytest.mark.parametrize("rcode,word", [("NXDOMAIN", "NXDOMAIN"), ("SERVFAIL", "SERVFAIL"),
+                                        ("TIMEOUT", "timeout"), ("NODATA", "no A record")])
+def test_unresolvable_host_is_reported_and_sends_nothing(rcode, word):
+    rec = Recorder()
+    lim = NoSleepLimiter()
+    out = fp.fingerprint("dead.example", active=True, confirm=True, extractors=rec.make(),
+                         guard=guard(), limiter=lim, resolver=_res(rcode))
+    assert out["gate"] == "dns_unresolved" and out["inconclusive"] is True
+    assert out["dns"]["rcode"] == rcode and word in out["reason"]
+    assert rec.sent == [] and out["probes_sent"] == []
+    assert lim.runs == 0          # a dead domain doesn't use up the session budget
+
+
+def test_dns_not_queried_off_tunnel():
+    calls = []
+    out = fp.fingerprint("dead.example", active=True, confirm=False,
+                         guard=guard(ifaces={"Ethernet": True}),
+                         resolver=lambda h: calls.append(h) or {"rcode": "NXDOMAIN", "a": []})
+    assert calls == [] and "REFUSED" in out["message"]
+
+
+def test_preview_flags_unresolvable_host():
+    out = fp.fingerprint("dead.example", active=True, confirm=False, guard=guard(),
+                         resolver=_res("NXDOMAIN"))
+    assert out["gate"] == "dns_unresolved" and "NXDOMAIN" in out["message"]
+    assert "confirm=True" not in out["message"]
+
+
+def test_resolver_exception_is_a_dns_failure_not_a_crash():
+    def boom(h):
+        raise RuntimeError("x")
+    out = fp.fingerprint("dead.example", active=True, confirm=True,
+                         extractors=Recorder().make(), guard=guard(), resolver=boom)
+    assert out["gate"] == "dns_unresolved" and out["dns"]["rcode"] == "ERROR"
+
+
+def test_resolved_ips_recorded_on_bundle():
+    out = fp.fingerprint("bad.example", active=True, confirm=True,
+                         extractors=Recorder().make(), guard=guard(),
+                         resolver=_res("NOERROR", ["203.0.113.80"]))
+    assert out["status"] == "ok" and out["ips"] == ["203.0.113.80"]
+    assert out["dns"]["rcode"] == "NOERROR"
+
+
+def test_all_probes_failing_is_inconclusive_with_reason():
+    rec = Recorder(fail={"http", "favicon", "tls"})
+    out = fp.fingerprint("bad.example", active=True, confirm=True,
+                         extractors=rec.make(), guard=guard(),
+                         resolver=_res("NOERROR", ["203.0.113.80"]))
+    assert out["status"] == "inconclusive" and out["inconclusive"] is True
+    assert "ConnectionError" in out["reason"] and "not clean" in out["reason"]
+
+
+def test_probe_failed_message_is_recorded():
+    def http(host):
+        raise active.ProbeFailed("https: ConnectionError: reset; http: ConnectionError: reset")
+    out = fp.fingerprint("bad.example", active=True, confirm=True,
+                         extractors={"http": http}, guard=guard())
+    assert "reset" in out["probe_errors"]["http"] and out["status"] == "inconclusive"
+
+
+def test_dns_failure_wording():
+    assert active.dns_failure({"rcode": "NOERROR", "a": ["203.0.113.80"]}) is None
+    assert active.dns_failure(None) is None
+    assert "NXDOMAIN" in active.dns_failure({"rcode": "NXDOMAIN", "a": []})
+
+
+def test_mcp_no_token_for_unresolvable_host(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(mcp_server, "_tokens", {})
+    monkeypatch.setattr(mcp_server, "_active_deps", lambda: {
+        "guard": guard(), "extractors_fn": lambda jarm=False: rec.make(jarm),
+        "missing": lambda jarm: [], "limiter": NoSleepLimiter(),
+        "resolver": _res("NXDOMAIN"), "clock": lambda: 0.0})
+    prev = mcp_server._fingerprint("dead.example", active=True)
+    assert prev["gate"] == "dns_unresolved" and "confirm_token" not in prev
+    assert rec.sent == []

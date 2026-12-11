@@ -76,6 +76,7 @@ def _active_deps() -> dict:
             "extractors_fn": active.default_extractors,
             "missing": active.missing_deps,
             "limiter": _get_limiter(),
+            "resolver": active.resolve_host,
             "clock": time.time}
 
 
@@ -100,8 +101,9 @@ def _fingerprint_active(seed: str, confirm: bool, jarm: bool,
 
     if not confirm:
         out = _fingerprint_fn(seed, active=True, confirm=False, jarm=jarm,
-                              guard=d["guard"])
-        if out.get("egress", {}).get("ok"):
+                              guard=d["guard"], resolver=d.get("resolver"))
+        # No token for a host that doesn't resolve: there is nothing to probe.
+        if out.get("egress", {}).get("ok") and out.get("gate") == "confirm_required":
             tok = secrets.token_urlsafe(9)
             _tokens[tok] = (host, jarm, now + _TOKEN_TTL)
             out["confirm_token"] = tok
@@ -118,7 +120,8 @@ def _fingerprint_active(seed: str, confirm: bool, jarm: bool,
                           "active=True, confirm=False first)"}
     return _fingerprint_fn(seed, active=True, confirm=True, jarm=jarm,
                            extractors=d["extractors_fn"](jarm=jarm),
-                           guard=d["guard"], limiter=d["limiter"])
+                           guard=d["guard"], limiter=d["limiter"],
+                           resolver=d.get("resolver"))
 
 
 def _fingerprint(seed: str, active: bool = False, confirm: bool = False,
@@ -199,7 +202,11 @@ def build_server():
         preview (probes + verified VPN egress) and a confirm_token; only after
         the analyst approves, call again with confirm=True and that token.
         Refused unless a VPN tunnel is up and the egress ASN is not the home
-        ASN. jarm=True adds 10 recognisable JARM handshakes; prefer the passive
+        ASN. The host is resolved (through the tunnel) first: a name that
+        doesn't resolve comes back as gate=dns_unresolved with the DNS result
+        (NXDOMAIN / SERVFAIL / timeout / no A record), marked inconclusive,
+        sends no probe and doesn't use one of the 10 session runs. A run where
+        no probe got data is status=inconclusive with the reason. jarm=True adds 10 recognisable JARM handshakes; prefer the passive
         Shodan JARM and leave it off unless the analyst asks for it."""
         return _fingerprint(seed, active, confirm, jarm, confirm_token or None)
 
